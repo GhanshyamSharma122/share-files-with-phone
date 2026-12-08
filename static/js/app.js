@@ -450,6 +450,70 @@ function setStreamProgress(loaded, total, startedAt) {
     etaLabel.textContent = speed > 0 ? `${Math.max(total - loaded, 0) / speed | 0}s left` : '-';
 }
 
+async function findMp4MoovRange(file) {
+    // Read only the MP4 box headers and locate the "moov" atom. Camera
+    // recordings often keep it at the end, and the browser needs it before
+    // playback can start.
+    if (!/\.(mp4|m4v|mov|3gp)$/i.test(file.name)) return null;
+    try {
+        let position = 0;
+        for (let index = 0; index < 64 && position + 8 <= file.size; index += 1) {
+            const buffer = await file
+                .slice(position, Math.min(position + 16, file.size))
+                .arrayBuffer();
+            if (buffer.byteLength < 8) return null;
+
+            const view = new DataView(buffer);
+            let boxSize = view.getUint32(0);
+            const boxType = String.fromCharCode(
+                view.getUint8(4), view.getUint8(5), view.getUint8(6), view.getUint8(7)
+            );
+            let headerSize = 8;
+
+            if (boxSize === 1) {
+                if (buffer.byteLength < 16) return null;
+                boxSize = view.getUint32(8) * 4294967296 + view.getUint32(12);
+                headerSize = 16;
+            } else if (boxSize === 0) {
+                boxSize = file.size - position;
+            }
+
+            if (boxSize < headerSize || position + boxSize > file.size) return null;
+            if (boxType === 'moov') {
+                return { start: position, end: position + boxSize };
+            }
+            position += boxSize;
+        }
+    } catch (error) {
+        // Fall back to sending the tail of the file first.
+    }
+    return null;
+}
+
+async function uploadCastRange(castId, file, start, stop, sentBytes, startedAt) {
+    let offset = start;
+    while (offset < stop) {
+        const end = Math.min(offset + CAST_CHUNK_SIZE, stop);
+        const chunk = file.slice(offset, end);
+        const response = await fetch('/cast/chunk/' + castId, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/octet-stream',
+                'X-Cast-Offset': String(offset)
+            },
+            body: chunk
+        });
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok) {
+            throw new Error(result.error || 'Upload failed');
+        }
+        offset = end;
+        sentBytes += chunk.size;
+        setStreamProgress(sentBytes, file.size, startedAt);
+    }
+    return sentBytes;
+}
+
 async function startStreamUpload() {
     if (!pendingStreamFile) {
         showToast('Choose a video first', 'warning');
@@ -486,24 +550,34 @@ async function startStreamUpload() {
         }
 
         castId = begin.cast_id;
-        let offset = 0;
-        while (offset < file.size) {
-            const chunk = file.slice(offset, Math.min(offset + CAST_CHUNK_SIZE, file.size));
-            const response = await fetch('/cast/chunk/' + castId, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/octet-stream',
-                    'X-Cast-Offset': String(offset)
-                },
-                body: chunk
-            });
-            const result = await response.json().catch(() => ({}));
-            if (!response.ok) {
-                throw new Error(result.error || 'Upload failed');
-            }
-            offset += chunk.size;
-            setStreamProgress(offset, file.size, startedAt);
+
+        // Send the metadata (moov atom) first so the PC can start playing
+        // before the rest of the file has arrived. If the format is not MP4,
+        // send the tail first because WebM keeps its cues there.
+        const moov = await findMp4MoovRange(file);
+        let segments;
+        if (moov) {
+            segments = [[moov.start, moov.end]];
+            if (moov.start > 0) segments.push([0, moov.start]);
+            if (moov.end < file.size) segments.push([moov.end, file.size]);
+        } else {
+            const tailSize = Math.min(file.size, 16 * 1024 * 1024);
+            const tailStart = file.size - tailSize;
+            segments = [[tailStart, file.size]];
+            if (tailStart > 0) segments.push([0, tailStart]);
         }
+
+        let sent = 0;
+        for (const [start, stop] of segments) {
+            if (stop > start) {
+                sent = await uploadCastRange(
+                    castId, file, start, stop, sent, startedAt
+                );
+            }
+        }
+
+        // Show the player immediately so the other device can start.
+        pollCast(true);
 
         const finishResponse = await fetch('/cast/finish/' + castId, { method: 'POST' });
         const finish = await finishResponse.json().catch(() => ({}));
@@ -535,6 +609,131 @@ async function startStreamUpload() {
     }
 }
 
+function castProgressMarkup() {
+    return `
+        <div class="cast-upload-progress" id="castUploadProgress">
+            <div class="progress-bar"><div class="progress-fill" id="castIncomingFill"></div></div>
+            <div class="progress-text">
+                <span id="castIncomingPercent">0%</span>
+                <span id="castIncomingSize">-</span>
+            </div>
+        </div>
+    `;
+}
+
+function castSendingMarkup(cast) {
+    return `
+        <div class="cast-uploading" id="castSenderView">
+            <div class="cast-badge">
+                <span class="cast-live-dot"></span>
+                <span id="castBadgeText">Sending to PC</span>
+            </div>
+            <div class="cast-file" title="${escapeHtml(cast.filename)}">${escapeHtml(cast.filename)}</div>
+            ${castProgressMarkup()}
+            <p class="stream-hint">
+                Your PC can start playing while the video is still sending.
+            </p>
+        </div>
+    `;
+}
+
+function castSentMarkup(cast) {
+    const watchUrl = '/watch/' + encodeURIComponent(cast.filename);
+    const downloadUrl = '/download/' + encodeURIComponent(cast.filename);
+    return `
+        <div class="cast-ready">
+            <div class="cast-badge">
+                <span class="cast-live-dot"></span>
+                <span id="castBadgeText">Sent to PC</span>
+            </div>
+            <div class="cast-file" title="${escapeHtml(cast.filename)}">${escapeHtml(cast.filename)}</div>
+            <p class="stream-hint">The video is playing on your PC. You can open it here too.</p>
+            <div class="cast-actions">
+                <a class="action-btn stream" href="${watchUrl}" target="_blank" rel="noopener">▶️ Play here</a>
+                <a class="action-btn download" href="${downloadUrl}">⬇️ Download</a>
+                <span class="stream-hint">${escapeHtml(cast.size_formatted)}</span>
+            </div>
+        </div>
+    `;
+}
+
+function castPlayerMarkup(cast, uploading, autoplay) {
+    const watchUrl = '/watch/' + encodeURIComponent(cast.filename);
+    const downloadUrl = '/download/' + encodeURIComponent(cast.filename);
+    const streamUrl = cast.url || '/stream/' + encodeURIComponent(cast.filename);
+    const badgeText = uploading ? 'Incoming video' : 'Now streaming';
+    const note = uploading
+        ? `<p class="stream-hint" id="castSendingNote">Playing while the phone is still sending…</p>`
+        : '';
+    const actions = `
+        <div class="cast-actions" id="castActions">
+            <a class="action-btn stream" href="${watchUrl}" target="_blank" rel="noopener">▶️ Full player</a>
+            ${uploading ? '' : `<a class="action-btn download" href="${downloadUrl}">⬇️ Download</a>`}
+            <span class="stream-hint">${escapeHtml(cast.size_formatted)}</span>
+        </div>
+    `;
+
+    if (!cast.playable) {
+        return `
+            <div class="cast-ready">
+                <div class="cast-badge">
+                    <span class="cast-live-dot"></span>
+                    <span id="castBadgeText">${uploading ? 'Receiving' : 'Received'}</span>
+                </div>
+                <div class="cast-file" title="${escapeHtml(cast.filename)}">${escapeHtml(cast.filename)}</div>
+                <p class="stream-hint">
+                    ${uploading
+                        ? 'Receiving the video. It will be ready to download when the transfer finishes.'
+                        : 'This format may not play in the browser. Download it and open it in VLC.'}
+                </p>
+                ${castProgressMarkup()}
+                ${actions}
+            </div>
+        `;
+    }
+
+    return `
+        <div class="cast-ready">
+            <div class="cast-badge">
+                <span class="cast-live-dot"></span>
+                <span id="castBadgeText">${badgeText}</span>
+            </div>
+            <div class="cast-file" title="${escapeHtml(cast.filename)}">${escapeHtml(cast.filename)}</div>
+            <video id="castVideo" class="cast-video" src="${streamUrl}" controls playsinline
+                preload="auto" ${autoplay ? 'autoplay' : ''}></video>
+            ${castProgressMarkup()}
+            ${note}
+            ${actions}
+        </div>
+    `;
+}
+
+function updateCastProgress(cast) {
+    const wrap = document.getElementById('castUploadProgress');
+    const fill = document.getElementById('castIncomingFill');
+    const percent = document.getElementById('castIncomingPercent');
+    const size = document.getElementById('castIncomingSize');
+
+    if (wrap) wrap.style.display = cast.status === 'uploading' ? '' : 'none';
+    if (fill) fill.style.width = Math.min(cast.percent, 100) + '%';
+    if (percent) percent.textContent = cast.percent.toFixed(1) + '%';
+    if (size) size.textContent = `${cast.received_formatted} / ${cast.size_formatted}`;
+}
+
+function startCastPlayback(shouldAutoplay) {
+    const video = document.getElementById('castVideo');
+    if (!video) return;
+    video.addEventListener('error', () => {
+        showToast('The browser could not play this video. Try MP4/WebM.', 'error');
+    });
+    if (shouldAutoplay) {
+        const playPromise = video.play();
+        if (playPromise && playPromise.catch) {
+            playPromise.catch(() => {});
+        }
+    }
+}
+
 function renderCast(cast) {
     const area = document.getElementById('castArea');
     if (!area) return;
@@ -556,93 +755,80 @@ function renderCast(cast) {
 
     const sameCast = renderedCastId === cast.id;
     const statusChanged = renderedCastStatus !== cast.status;
+    const isSender = cast.sender_id === getDeviceId();
+    // Only autoplay a fresh cast. Reopening the page should not blast an old
+    // video that was sent hours ago.
+    const isFresh = (Date.now() / 1000) - cast.created < 300;
+    const shouldAutoplay = !isSender && isFresh && cast.id !== lastPlayedCastId;
 
     if (cast.status === 'uploading') {
-        if (!sameCast || statusChanged) {
+        if (isSender) {
+            if (!sameCast || !document.getElementById('castSenderView')) {
+                renderedCastId = cast.id;
+                renderedCastStatus = cast.status;
+                area.innerHTML = castSendingMarkup(cast);
+            }
+            updateCastProgress(cast);
+            return;
+        }
+
+        // Another device is sending. Start the player right away and let the
+        // server feed it bytes as the phone uploads them.
+        if (!sameCast || !document.getElementById('castVideo')) {
             renderedCastId = cast.id;
             renderedCastStatus = cast.status;
-            area.innerHTML = `
-                <div class="cast-uploading">
-                    <div class="cast-badge"><span class="cast-live-dot"></span> Incoming video</div>
-                    <div class="cast-file" id="castFile" title="${escapeHtml(cast.filename)}">${escapeHtml(cast.filename)}</div>
-                    <div class="progress-bar"><div class="progress-fill" id="castIncomingFill"></div></div>
-                    <div class="progress-text">
-                        <span id="castIncomingPercent">0%</span>
-                        <span id="castIncomingSize">-</span>
-                    </div>
-                    <p class="stream-hint">The video will start playing here when it is ready.</p>
-                </div>
-            `;
+            lastPlayedCastId = cast.id;
+            area.innerHTML = castPlayerMarkup(cast, true, shouldAutoplay);
+            startCastPlayback(shouldAutoplay);
+            if (cast.playable) {
+                showToast(
+                    `Receiving "${cast.filename}" from the phone. Playing while it sends…`,
+                    'info'
+                );
+            }
         }
-        const fill = document.getElementById('castIncomingFill');
-        const percent = document.getElementById('castIncomingPercent');
-        const size = document.getElementById('castIncomingSize');
-        if (fill) fill.style.width = Math.min(cast.percent, 100) + '%';
-        if (percent) percent.textContent = cast.percent.toFixed(1) + '%';
-        if (size) size.textContent = `${cast.received_formatted} / ${cast.size_formatted}`;
+        updateCastProgress(cast);
         return;
     }
 
     if (cast.status === 'ready') {
-        if (sameCast && !statusChanged) return;
-        renderedCastId = cast.id;
-        renderedCastStatus = cast.status;
-
-        const streamUrl = '/stream/' + encodeURIComponent(cast.filename);
-        const watchUrl = '/watch/' + encodeURIComponent(cast.filename);
-        const downloadUrl = '/download/' + encodeURIComponent(cast.filename);
-        const playable = cast.playable;
-
-        if (!playable) {
-            area.innerHTML = `
-                <div class="cast-ready">
-                    <div class="cast-badge"><span class="cast-live-dot"></span> Received</div>
-                    <div class="cast-file" title="${escapeHtml(cast.filename)}">${escapeHtml(cast.filename)}</div>
-                    <p class="stream-hint">This format may not play in the browser. Download it and open it in VLC.</p>
-                    <div class="cast-actions">
-                        <a class="action-btn download" href="${downloadUrl}">⬇️ Download video</a>
-                    </div>
-                </div>
-            `;
-            showToast(`Video from your phone is ready: ${cast.filename}`, 'info');
+        // The viewer already has the video element from the sending phase.
+        // Keep it playing instead of rebuilding and restarting it.
+        if (sameCast && statusChanged && document.getElementById('castVideo')) {
+            renderedCastStatus = cast.status;
+            const badge = document.getElementById('castBadgeText');
+            if (badge) badge.textContent = 'Now streaming';
+            const note = document.getElementById('castSendingNote');
+            if (note) note.remove();
+            const actions = document.getElementById('castActions');
+            if (actions && !actions.querySelector('.action-btn.download')) {
+                const link = document.createElement('a');
+                link.className = 'action-btn download';
+                link.href = '/download/' + encodeURIComponent(cast.filename);
+                link.textContent = '⬇️ Download';
+                actions.insertBefore(link, actions.lastElementChild);
+            }
+            updateCastProgress(cast);
             return;
         }
 
-        const isSender = cast.sender_id === getDeviceId();
-        // Only autoplay a fresh cast. Reopening the page should not blast an
-        // old video that was sent hours ago.
-        const isFresh = (Date.now() / 1000) - cast.created < 300;
-        const shouldAutoplay = !isSender && isFresh && cast.id !== lastPlayedCastId;
+        if (sameCast && !statusChanged) return;
+
+        renderedCastId = cast.id;
+        renderedCastStatus = cast.status;
+
+        if (isSender) {
+            area.innerHTML = castSentMarkup(cast);
+            return;
+        }
+
         lastPlayedCastId = cast.id;
+        area.innerHTML = castPlayerMarkup(cast, false, shouldAutoplay);
+        updateCastProgress(cast);
+        startCastPlayback(shouldAutoplay);
 
-        area.innerHTML = `
-            <div class="cast-ready">
-                <div class="cast-badge"><span class="cast-live-dot"></span> Now streaming</div>
-                <div class="cast-file" title="${escapeHtml(cast.filename)}">${escapeHtml(cast.filename)}</div>
-                <video id="castVideo" class="cast-video" src="${streamUrl}" controls playsinline
-                    preload="metadata" ${shouldAutoplay ? 'autoplay' : ''}></video>
-                <div class="cast-actions">
-                    <a class="action-btn stream" href="${watchUrl}" target="_blank" rel="noopener">▶️ Full player</a>
-                    <a class="action-btn download" href="${downloadUrl}">⬇️ Download</a>
-                    <span class="stream-hint">${escapeHtml(cast.size_formatted)}</span>
-                </div>
-            </div>
-        `;
-
-        const video = document.getElementById('castVideo');
-        if (video) {
-            video.addEventListener('error', () => {
-                showToast('The PC browser could not play this video. Try MP4/WebM.', 'error');
-            });
-            if (shouldAutoplay) {
-                const playPromise = video.play();
-                if (playPromise && playPromise.catch) {
-                    playPromise.catch(() => {
-                        showToast('Video is ready. Press play in the player.', 'info');
-                    });
-                }
-                showToast(`Now streaming from your phone: ${cast.filename}`, 'success');
-            }
+        if (shouldAutoplay) {
+            showToast(`Now streaming from your phone: ${cast.filename}`, 'success');
         }
     }
 }

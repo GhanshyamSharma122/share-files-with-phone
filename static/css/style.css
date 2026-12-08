@@ -770,6 +770,12 @@ body {
     gap: 10px;
 }
 
+.cast-upload-progress {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
 .cast-badge {
     display: inline-flex;
     align-items: center;

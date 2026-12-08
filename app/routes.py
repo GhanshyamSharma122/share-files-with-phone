@@ -1,13 +1,15 @@
 # Flask routes for the Wi-Fi File Share application
 import os
-import shutil
 import mimetypes
 import threading
 import time
 import uuid
 from urllib.parse import quote
 
-from flask import Blueprint, request, render_template, send_from_directory, abort, jsonify
+from flask import (
+    Blueprint, request, render_template, send_from_directory, abort, jsonify,
+    Response
+)
 
 from app.config import (
     SHARED_FOLDER, PORT, MAX_CONTENT_LENGTH, CAST_FOLDER,
@@ -63,36 +65,46 @@ def _unique_shared_name(filename):
     return candidate
 
 
-def _remove_partial(session):
-    """Delete a partially uploaded cast file, ignoring errors."""
-    part_path = session.get("part_path")
-    if not part_path:
+def _remove_upload(session):
+    """Delete an unfinished cast file, ignoring errors."""
+    if session.get("status") == "ready":
+        return
+    session["status"] = "canceled"
+    path = session.get("path") or session.get("part_path")
+    if not path:
         return
     try:
-        if os.path.exists(part_path):
-            os.remove(part_path)
+        if os.path.exists(path):
+            os.remove(path)
     except OSError:
         pass
 
 
+def _drop_session(session):
+    """Forget a session, deleting the file only if it never finished."""
+    if session["status"] != "ready":
+        _remove_upload(session)
+    CAST_SESSIONS.pop(session["id"], None)
+
+
 def _cleanup_casts():
-    """Drop old cast sessions and their temporary files."""
+    """Drop old cast sessions and unfinished upload files."""
+    global CAST_CURRENT_ID
     now = time.time()
     with CAST_LOCK:
         for cast_id, session in list(CAST_SESSIONS.items()):
-            if cast_id == CAST_CURRENT_ID:
+            if now - session["created"] <= CAST_MAX_AGE:
                 continue
-            if now - session["created"] > CAST_MAX_AGE:
-                _remove_partial(session)
-                CAST_SESSIONS.pop(cast_id, None)
+            if cast_id == CAST_CURRENT_ID:
+                CAST_CURRENT_ID = None
+            _drop_session(session)
 
         if len(CAST_SESSIONS) > CAST_MAX_SESSIONS:
             ordered = sorted(CAST_SESSIONS.values(), key=lambda s: s["created"])
             for session in ordered[:len(CAST_SESSIONS) - CAST_MAX_SESSIONS]:
                 if session["id"] == CAST_CURRENT_ID:
                     continue
-                _remove_partial(session)
-                CAST_SESSIONS.pop(session["id"], None)
+                _drop_session(session)
 
         # Remove orphaned temp files left by a previous server run.
         cutoff = now - CAST_MAX_AGE
@@ -103,6 +115,47 @@ def _cleanup_casts():
                     os.remove(path)
         except OSError:
             pass
+
+
+def _add_range(ranges, start, end):
+    """Add a byte range and merge it with existing ranges."""
+    merged = []
+    for range_start, range_end in sorted(ranges + [[start, end]]):
+        if merged and range_start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], range_end)
+        else:
+            merged.append([range_start, range_end])
+    ranges[:] = merged
+
+
+def _range_covers(ranges, start, end):
+    """Return True when the whole [start, end) range is available."""
+    return any(s <= start and end <= e for s, e in ranges)
+
+
+def _range_overlaps(ranges, start, end):
+    """Return True when [start, end) overlaps an existing range."""
+    return any(start < e and s < end for s, e in ranges)
+
+
+def _active_cast_for(filename):
+    """Find an upload that is still receiving data for this file."""
+    base = os.path.basename(filename)
+    with CAST_LOCK:
+        for session in CAST_SESSIONS.values():
+            if session["filename"] == base and session["status"] == "uploading":
+                return session
+    return None
+
+
+def _active_cast_names():
+    """Names of files that are still being received from another device."""
+    with CAST_LOCK:
+        return {
+            session["filename"]
+            for session in CAST_SESSIONS.values()
+            if session["status"] == "uploading"
+        }
 
 
 def _cast_payload(session):
@@ -123,9 +176,116 @@ def _cast_payload(session):
         "status": session["status"],
         "playable": session["playable"],
         "sender_id": session["sender_id"],
-        "url": f"/stream/{quote(session['filename'])}" if session["status"] == "ready" else None,
+        "url": f"/stream/{quote(session['filename'])}",
         "created": session["created"],
     }
+
+
+def _parse_byte_range(range_header, size):
+    """Parse a single HTTP byte range. Returns None, a tuple, or 'invalid'."""
+    if not range_header or not range_header.startswith("bytes="):
+        return None
+    spec = range_header[6:].split(",", 1)[0].strip()
+    if "-" not in spec:
+        return "invalid"
+    start_text, end_text = spec.split("-", 1)
+    try:
+        if start_text == "":
+            suffix = int(end_text)
+            if suffix <= 0:
+                return "invalid"
+            start = max(size - suffix, 0)
+            end = size - 1
+        else:
+            start = int(start_text)
+            end = int(end_text) if end_text else size - 1
+            end = min(end, size - 1)
+        if start < 0 or start >= size or start > end:
+            return "invalid"
+        return start, end
+    except ValueError:
+        return "invalid"
+
+
+def _range_stream(session, path, start, length):
+    """Yield the requested bytes, waiting while the phone is still sending."""
+    end = start + length
+    position = start
+    deadline = time.time() + 15 * 60
+
+    try:
+        handle = open(path, "rb")
+    except OSError:
+        return
+
+    with handle:
+        while position < end:
+            if time.time() > deadline:
+                break
+
+            available_end = None
+            with session["lock"]:
+                for range_start, range_end in session["ranges"]:
+                    if range_start <= position < range_end:
+                        available_end = min(range_end, end)
+                        break
+                status = session["status"]
+
+            if available_end is None:
+                if status != "uploading":
+                    break
+                time.sleep(0.05)
+                continue
+
+            handle.seek(position)
+            data = handle.read(min(256 * 1024, available_end - position))
+            if not data:
+                time.sleep(0.05)
+                continue
+            position += len(data)
+            yield data
+
+
+def _progressive_response(session, path, mimetype):
+    """Serve a video while it is still being streamed from the phone."""
+    size = session["size"]
+    start, end = 0, size - 1
+    status_code = 200
+    content_range = None
+
+    parsed = _parse_byte_range(request.headers.get("Range"), size)
+    if parsed == "invalid":
+        return Response(
+            status=416,
+            headers={
+                "Content-Range": f"bytes */{size}",
+                "Accept-Ranges": "bytes",
+            }
+        )
+    if parsed:
+        start, end = parsed
+        status_code = 206
+        content_range = f"bytes {start}-{end}/{size}"
+
+    length = end - start + 1
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Length": str(length),
+        "Content-Type": mimetype,
+        "Cache-Control": "no-cache",
+    }
+    if content_range:
+        headers["Content-Range"] = content_range
+
+    if request.method == "HEAD":
+        return Response(status=status_code, headers=headers)
+
+    return Response(
+        _range_stream(session, path, start, length),
+        status=status_code,
+        headers=headers,
+        direct_passthrough=True
+    )
 
 
 @main.route("/")
@@ -135,9 +295,11 @@ def index():
     url = f"http://{ip}:{PORT}"
     qr_code = generate_qr_code(url)
     stats = get_storage_stats()
+    active = _active_cast_names()
+    files = [f for f in list_shared_files() if f["name"] not in active]
     return render_template(
         "index.html", 
-        files=list_shared_files(), 
+        files=files, 
         ip=ip, 
         port=PORT,
         qr_code=qr_code, 
@@ -178,6 +340,11 @@ def stream_file(filename):
         abort(404)
 
     mimetype = mimetypes.guess_type(filename)[0] or 'application/octet-stream'
+
+    active_cast = _active_cast_for(filename)
+    if active_cast:
+        return _progressive_response(active_cast, full_path, mimetype)
+
     response = send_from_directory(
         SHARED_FOLDER, filename, mimetype=mimetype, conditional=True
     )
@@ -229,28 +396,31 @@ def cast_begin():
     _cleanup_casts()
 
     cast_id = uuid.uuid4().hex
-    part_path = os.path.join(CAST_FOLDER, f"{cast_id}.part")
-    try:
-        with open(part_path, "wb"):
-            pass
-    except OSError:
-        return jsonify({"success": False, "error": "Could not start the stream"}), 500
-
-    session = {
-        "id": cast_id,
-        "filename": filename,
-        "part_path": part_path,
-        "size": size,
-        "received": 0,
-        "status": "uploading",
-        "playable": extension in BROWSER_VIDEO_EXTENSIONS,
-        "sender_id": sender_id,
-        "created": time.time(),
-        "lock": threading.Lock(),
-    }
-
     global CAST_CURRENT_ID
     with CAST_LOCK:
+        # Reserve the final name up front so the player and the file list can
+        # use one URL from the first byte to the last byte.
+        filename = _unique_shared_name(filename)
+        path = os.path.join(SHARED_FOLDER, filename)
+        try:
+            with open(path, "wb"):
+                pass
+        except OSError:
+            return jsonify({"success": False, "error": "Could not start the stream"}), 500
+
+        session = {
+            "id": cast_id,
+            "filename": filename,
+            "path": path,
+            "size": size,
+            "received": 0,
+            "ranges": [],
+            "status": "uploading",
+            "playable": extension in BROWSER_VIDEO_EXTENSIONS,
+            "sender_id": sender_id,
+            "created": time.time(),
+            "lock": threading.Lock(),
+        }
         CAST_SESSIONS[cast_id] = session
         CAST_CURRENT_ID = cast_id
 
@@ -258,6 +428,7 @@ def cast_begin():
         "success": True,
         "cast_id": cast_id,
         "filename": filename,
+        "url": f"/stream/{quote(filename)}",
         "chunk_size": 4 * 1024 * 1024,
     })
 
@@ -268,8 +439,6 @@ def cast_chunk(cast_id):
     session = CAST_SESSIONS.get(cast_id)
     if not session:
         return jsonify({"success": False, "error": "Stream not found"}), 404
-    if session["status"] != "uploading":
-        return jsonify({"success": False, "error": "Stream is already complete"}), 409
 
     try:
         offset = int(request.headers.get("X-Cast-Offset", "-1"))
@@ -280,23 +449,34 @@ def cast_chunk(cast_id):
     if not data:
         return jsonify({"success": False, "error": "Empty chunk"}), 400
 
+    end = offset + len(data)
+    if offset < 0 or end > session["size"]:
+        return jsonify({"success": False, "error": "Chunk is outside the file"}), 400
+
     with session["lock"]:
-        if offset != session["received"]:
+        if session["status"] != "uploading":
+            return jsonify({"success": False, "error": "Stream is already complete"}), 409
+
+        # Retried chunks are harmless once their bytes are already stored.
+        if _range_covers(session["ranges"], offset, end):
             return jsonify({
-                "success": False,
-                "error": "Chunk out of order",
+                "success": True,
                 "received": session["received"],
-            }), 409
-        if session["received"] + len(data) > session["size"]:
-            return jsonify({"success": False, "error": "Chunk is larger than the file"}), 400
+                "size": session["size"],
+                "percent": round(session["received"] * 100.0 / session["size"], 1),
+            })
+        if _range_overlaps(session["ranges"], offset, end):
+            return jsonify({"success": False, "error": "Chunk overlaps existing data"}), 409
 
         try:
-            with open(session["part_path"], "r+b") as handle:
+            with open(session["path"], "r+b") as handle:
                 handle.seek(offset)
                 handle.write(data)
+                handle.flush()
         except OSError:
             return jsonify({"success": False, "error": "Could not write the video"}), 500
 
+        _add_range(session["ranges"], offset, end)
         session["received"] += len(data)
         received = session["received"]
 
@@ -320,7 +500,9 @@ def cast_finish(cast_id):
         return jsonify({"success": True, "cast": _cast_payload(session)})
 
     with session["lock"]:
-        if session["received"] != session["size"]:
+        if session["received"] != session["size"] or not _range_covers(
+            session["ranges"], 0, session["size"]
+        ):
             return jsonify({
                 "success": False,
                 "error": "The video upload is not complete",
@@ -328,21 +510,7 @@ def cast_finish(cast_id):
                 "size": session["size"],
             }), 400
 
-        final_name = _unique_shared_name(session["filename"])
-        final_path = os.path.join(SHARED_FOLDER, final_name)
-        try:
-            os.replace(session["part_path"], final_path)
-        except OSError:
-            try:
-                shutil.move(session["part_path"], final_path)
-            except OSError:
-                return jsonify({"success": False, "error": "Could not save the video"}), 500
-
-        session.update({
-            "filename": final_name,
-            "part_path": None,
-            "status": "ready",
-        })
+        session["status"] = "ready"
         CAST_CURRENT_ID = cast_id
 
     return jsonify({"success": True, "cast": _cast_payload(session)})
@@ -357,7 +525,7 @@ def cast_cancel(cast_id):
         if CAST_CURRENT_ID == cast_id:
             CAST_CURRENT_ID = None
     if session:
-        _remove_partial(session)
+        _remove_upload(session)
     return jsonify({"success": True})
 
 
