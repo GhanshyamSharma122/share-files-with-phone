@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <title>{{ filename }} - Wi-Fi Share</title>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+
+<body class="player-page">
+
+    <div class="player-shell">
+        <header class="player-header">
+            <a class="player-back" href="/">← Back to files</a>
+            <div class="player-meta">
+                <span class="player-title" title="{{ filename }}">{{ filename }}</span>
+                <span class="player-size">{{ size }}</span>
+            </div>
+            <a class="action-btn download" href="{{ download_url }}">⬇️ Download</a>
+        </header>
+
+        {% if playable %}
+        <div class="player-stage">
+            <video src="{{ stream_url }}" controls autoplay playsinline preload="metadata"></video>
+        </div>
+        <p class="player-help">
+            Streaming from the shared folder. Use the player controls to seek or pause.
+        </p>
+        {% else %}
+        <div class="player-stage player-unplayable">
+            <span class="player-unplayable-icon">🎬</span>
+            <h2>This video format cannot play in the browser</h2>
+            <p>
+                Browsers usually cannot play this file directly. Download it and open it
+                with VLC or your phone's video player.
+            </p>
+            <a class="action-btn download" href="{{ download_url }}">⬇️ Download video</a>
+        </div>
+        {% endif %}
+    </div>
+
+</body>
+
+</html>

@@ -207,7 +207,7 @@ function toggleAllFiles() {
     updateSelectedCount();
 }
 
-async function downloadSelected() {
+function downloadSelected() {
     const files = getSelectedFiles();
     if (files.length === 0) {
         showToast('Select at least one file to download', 'warning');
@@ -216,36 +216,34 @@ async function downloadSelected() {
 
     const button = document.querySelector('.download-all');
     button.disabled = true;
-    button.textContent = '⏳ Preparing ZIP...';
 
-    try {
-        const response = await fetch('/download-zip', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ files })
-        });
-        if (!response.ok) {
-            const data = await response.json().catch(() => ({}));
-            throw new Error(data.error || 'Could not prepare the download');
-        }
+    // Browsers download one file per request. Trigger them one at a time so
+    // the same file is not skipped and the browser can ask for permission.
+    files.forEach((filename, index) => {
+        setTimeout(() => {
+            const link = document.createElement('a');
+            link.href = '/download/' + encodeURIComponent(filename);
+            link.download = filename;
+            link.rel = 'noopener';
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+        }, index * 450);
+    });
 
-        const blob = await response.blob();
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = 'wifi-share-files.zip';
-        document.body.appendChild(link);
-        link.click();
-        link.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
-        showToast(`Downloading ${files.length} file(s) as one ZIP`, 'success');
-    } catch (error) {
-        showToast(error.message || 'Download failed', 'error');
-    } finally {
-        button.disabled = false;
-        button.innerHTML = '⬇️ Download selected (<span id="selectedCount">0</span>)';
-        updateSelectedCount();
+    if (files.length === 1) {
+        showToast('Downloading 1 file', 'success');
+    } else {
+        showToast(
+            `Starting ${files.length} separate downloads. Allow multiple downloads if asked.`,
+            'info'
+        );
     }
+
+    setTimeout(() => {
+        button.disabled = false;
+        button.innerHTML = `⬇️ Download selected (<span id="selectedCount">${getSelectedFiles().length}</span>)`;
+    }, files.length * 450 + 1200);
 }
 
 // ========== FILE ACTIONS ==========
@@ -339,6 +337,335 @@ document.addEventListener('keydown', e => {
 document.getElementById('previewModal').addEventListener('click', e => {
     if (e.target.id === 'previewModal') closeModal();
 });
+
+// ========== PHONE -> PC VIDEO STREAMING ==========
+const CAST_CHUNK_SIZE = 4 * 1024 * 1024;
+const BROWSER_VIDEO_EXTENSIONS = ['.mp4', '.webm', '.m4v', '.ogv', '.3gp'];
+
+let pendingStreamFile = null;
+let streamUploading = false;
+let renderedCastId = null;
+let renderedCastStatus = null;
+let lastPlayedCastId = null;
+
+const streamInput = document.getElementById('streamInput');
+const streamSendBtn = document.getElementById('streamSendBtn');
+
+function getDeviceId() {
+    try {
+        let id = localStorage.getItem('wifiShareDeviceId');
+        if (!id) {
+            id = (window.crypto && window.crypto.randomUUID)
+                ? window.crypto.randomUUID()
+                : `dev-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+            localStorage.setItem('wifiShareDeviceId', id);
+        }
+        return id;
+    } catch (error) {
+        return 'unknown-device';
+    }
+}
+
+function isKnownVideoFile(filename) {
+    const dot = filename.lastIndexOf('.');
+    if (dot === -1) return false;
+    return [
+        '.mp4', '.webm', '.mkv', '.avi', '.mov', '.flv', '.wmv', '.m4v',
+        '.3gp', '.ogv', '.ts', '.mts', '.m2ts'
+    ].includes(filename.slice(dot).toLowerCase());
+}
+
+function isBrowserPlayableVideo(filename) {
+    const dot = filename.lastIndexOf('.');
+    if (dot === -1) return false;
+    return BROWSER_VIDEO_EXTENSIONS.includes(filename.slice(dot).toLowerCase());
+}
+
+if (streamInput) {
+    streamInput.addEventListener('change', event => {
+        const file = event.target.files && event.target.files[0];
+        if (!file) return;
+        selectStreamVideo(file);
+    });
+}
+
+function selectStreamVideo(file) {
+    if (!file.type.startsWith('video/') && !isKnownVideoFile(file.name)) {
+        showToast('Please choose a video file', 'warning');
+        return;
+    }
+
+    pendingStreamFile = file;
+    const playable = isBrowserPlayableVideo(file.name);
+    const pick = document.getElementById('streamPick');
+    pick.innerHTML = `
+        <div class="stream-picked">
+            <span class="stream-picked-icon">🎬</span>
+            <div class="stream-picked-info">
+                <div class="stream-picked-name" title="${escapeHtml(file.name)}">${escapeHtml(file.name)}</div>
+                <div class="stream-picked-meta">${formatSize(file.size)}${playable ? '' : ' · format may not play in a browser'}</div>
+            </div>
+            <button class="stream-clear" type="button" title="Remove" onclick="clearStreamSelection()">&times;</button>
+        </div>
+    `;
+    streamSendBtn.disabled = false;
+    streamSendBtn.innerHTML = '<span>📡</span> <span id="streamSendLabel">Stream to PC</span>';
+
+    if (!playable) {
+        showToast('This format may not play in the PC browser. MP4/WebM is recommended.', 'warning');
+    }
+}
+
+function clearStreamSelection() {
+    pendingStreamFile = null;
+    if (streamInput) streamInput.value = '';
+    document.getElementById('streamPick').innerHTML =
+        '<span class="stream-empty">No video selected yet</span>';
+    streamSendBtn.disabled = true;
+}
+
+function escapeHtml(text) {
+    return String(text)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function setStreamProgress(loaded, total, startedAt) {
+    const fill = document.getElementById('streamProgressFill');
+    const percentLabel = document.getElementById('streamPercent');
+    const speedLabel = document.getElementById('streamSpeed');
+    const etaLabel = document.getElementById('streamEta');
+    if (!fill) return;
+
+    const percent = total > 0 ? (loaded / total) * 100 : 0;
+    fill.style.width = Math.min(percent, 100) + '%';
+    percentLabel.textContent = percent.toFixed(1) + '%';
+
+    const elapsed = Math.max((Date.now() - startedAt) / 1000, 0.1);
+    const speed = loaded / elapsed;
+    speedLabel.textContent = formatSize(speed) + '/s';
+    etaLabel.textContent = speed > 0 ? `${Math.max(total - loaded, 0) / speed | 0}s left` : '-';
+}
+
+async function startStreamUpload() {
+    if (!pendingStreamFile) {
+        showToast('Choose a video first', 'warning');
+        return;
+    }
+    if (streamUploading) return;
+
+    const file = pendingStreamFile;
+    const deviceId = getDeviceId();
+    const progressContainer = document.getElementById('streamProgressContainer');
+    const startedAt = Date.now();
+    let castId = null;
+
+    streamUploading = true;
+    streamSendBtn.disabled = true;
+    streamSendBtn.innerHTML = '<span>⏳</span> <span id="streamSendLabel">Preparing…</span>';
+    progressContainer.classList.add('active');
+    setStreamProgress(0, file.size, startedAt);
+
+    try {
+        const beginResponse = await fetch('/cast/begin', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                filename: file.name,
+                size: file.size,
+                type: file.type,
+                device_id: deviceId
+            })
+        });
+        const begin = await beginResponse.json().catch(() => ({}));
+        if (!beginResponse.ok || !begin.success) {
+            throw new Error(begin.error || 'Could not start streaming');
+        }
+
+        castId = begin.cast_id;
+        let offset = 0;
+        while (offset < file.size) {
+            const chunk = file.slice(offset, Math.min(offset + CAST_CHUNK_SIZE, file.size));
+            const response = await fetch('/cast/chunk/' + castId, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/octet-stream',
+                    'X-Cast-Offset': String(offset)
+                },
+                body: chunk
+            });
+            const result = await response.json().catch(() => ({}));
+            if (!response.ok) {
+                throw new Error(result.error || 'Upload failed');
+            }
+            offset += chunk.size;
+            setStreamProgress(offset, file.size, startedAt);
+        }
+
+        const finishResponse = await fetch('/cast/finish/' + castId, { method: 'POST' });
+        const finish = await finishResponse.json().catch(() => ({}));
+        if (!finishResponse.ok || !finish.success) {
+            throw new Error(finish.error || 'Could not finish streaming');
+        }
+
+        showToast(`Streaming "${file.name}" to your PC`, 'success');
+        pendingStreamFile = null;
+        if (streamInput) streamInput.value = '';
+        document.getElementById('streamPick').innerHTML =
+            '<span class="stream-empty">Video sent. Pick another one anytime.</span>';
+        streamSendBtn.innerHTML = '<span>✅</span> <span id="streamSendLabel">Sent</span>';
+
+        pollCast(true);
+    } catch (error) {
+        showToast(error.message || 'Streaming failed', 'error');
+        if (castId) {
+            fetch('/cast/cancel/' + castId, { method: 'POST' }).catch(() => {});
+        }
+    } finally {
+        streamUploading = false;
+        setTimeout(() => {
+            streamSendBtn.disabled = !pendingStreamFile;
+            if (pendingStreamFile) {
+                streamSendBtn.innerHTML = '<span>📡</span> <span id="streamSendLabel">Stream to PC</span>';
+            }
+        }, 1500);
+    }
+}
+
+function renderCast(cast) {
+    const area = document.getElementById('castArea');
+    if (!area) return;
+
+    if (!cast) {
+        if (renderedCastId !== null) {
+            renderedCastId = null;
+            renderedCastStatus = null;
+            area.innerHTML = `
+                <div class="cast-empty">
+                    <span class="cast-empty-icon">📡</span>
+                    <p>Waiting for a video from your phone…</p>
+                    <p class="stream-hint">Pick a video on your phone and it will appear here automatically.</p>
+                </div>
+            `;
+        }
+        return;
+    }
+
+    const sameCast = renderedCastId === cast.id;
+    const statusChanged = renderedCastStatus !== cast.status;
+
+    if (cast.status === 'uploading') {
+        if (!sameCast || statusChanged) {
+            renderedCastId = cast.id;
+            renderedCastStatus = cast.status;
+            area.innerHTML = `
+                <div class="cast-uploading">
+                    <div class="cast-badge"><span class="cast-live-dot"></span> Incoming video</div>
+                    <div class="cast-file" id="castFile" title="${escapeHtml(cast.filename)}">${escapeHtml(cast.filename)}</div>
+                    <div class="progress-bar"><div class="progress-fill" id="castIncomingFill"></div></div>
+                    <div class="progress-text">
+                        <span id="castIncomingPercent">0%</span>
+                        <span id="castIncomingSize">-</span>
+                    </div>
+                    <p class="stream-hint">The video will start playing here when it is ready.</p>
+                </div>
+            `;
+        }
+        const fill = document.getElementById('castIncomingFill');
+        const percent = document.getElementById('castIncomingPercent');
+        const size = document.getElementById('castIncomingSize');
+        if (fill) fill.style.width = Math.min(cast.percent, 100) + '%';
+        if (percent) percent.textContent = cast.percent.toFixed(1) + '%';
+        if (size) size.textContent = `${cast.received_formatted} / ${cast.size_formatted}`;
+        return;
+    }
+
+    if (cast.status === 'ready') {
+        if (sameCast && !statusChanged) return;
+        renderedCastId = cast.id;
+        renderedCastStatus = cast.status;
+
+        const streamUrl = '/stream/' + encodeURIComponent(cast.filename);
+        const watchUrl = '/watch/' + encodeURIComponent(cast.filename);
+        const downloadUrl = '/download/' + encodeURIComponent(cast.filename);
+        const playable = cast.playable;
+
+        if (!playable) {
+            area.innerHTML = `
+                <div class="cast-ready">
+                    <div class="cast-badge"><span class="cast-live-dot"></span> Received</div>
+                    <div class="cast-file" title="${escapeHtml(cast.filename)}">${escapeHtml(cast.filename)}</div>
+                    <p class="stream-hint">This format may not play in the browser. Download it and open it in VLC.</p>
+                    <div class="cast-actions">
+                        <a class="action-btn download" href="${downloadUrl}">⬇️ Download video</a>
+                    </div>
+                </div>
+            `;
+            showToast(`Video from your phone is ready: ${cast.filename}`, 'info');
+            return;
+        }
+
+        const isSender = cast.sender_id === getDeviceId();
+        // Only autoplay a fresh cast. Reopening the page should not blast an
+        // old video that was sent hours ago.
+        const isFresh = (Date.now() / 1000) - cast.created < 300;
+        const shouldAutoplay = !isSender && isFresh && cast.id !== lastPlayedCastId;
+        lastPlayedCastId = cast.id;
+
+        area.innerHTML = `
+            <div class="cast-ready">
+                <div class="cast-badge"><span class="cast-live-dot"></span> Now streaming</div>
+                <div class="cast-file" title="${escapeHtml(cast.filename)}">${escapeHtml(cast.filename)}</div>
+                <video id="castVideo" class="cast-video" src="${streamUrl}" controls playsinline
+                    preload="metadata" ${shouldAutoplay ? 'autoplay' : ''}></video>
+                <div class="cast-actions">
+                    <a class="action-btn stream" href="${watchUrl}" target="_blank" rel="noopener">▶️ Full player</a>
+                    <a class="action-btn download" href="${downloadUrl}">⬇️ Download</a>
+                    <span class="stream-hint">${escapeHtml(cast.size_formatted)}</span>
+                </div>
+            </div>
+        `;
+
+        const video = document.getElementById('castVideo');
+        if (video) {
+            video.addEventListener('error', () => {
+                showToast('The PC browser could not play this video. Try MP4/WebM.', 'error');
+            });
+            if (shouldAutoplay) {
+                const playPromise = video.play();
+                if (playPromise && playPromise.catch) {
+                    playPromise.catch(() => {
+                        showToast('Video is ready. Press play in the player.', 'info');
+                    });
+                }
+                showToast(`Now streaming from your phone: ${cast.filename}`, 'success');
+            }
+        }
+    }
+}
+
+async function pollCast(force = false) {
+    if (!force && document.hidden) return;
+    try {
+        const response = await fetch('/cast/current', { cache: 'no-store' });
+        if (!response.ok) return;
+        const data = await response.json();
+        renderCast(data.cast);
+    } catch (error) {
+        // Server may be restarting; try again on the next tick.
+    }
+}
+
+if (streamInput) {
+    pollCast(true);
+    setInterval(() => pollCast(false), 2500);
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) pollCast(true);
+    });
+}
 
 // ========== CLIPBOARD PASTE ==========
 document.addEventListener('paste', async e => {

@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+
+# Runtime data
+shared_files/
+cast_temp/

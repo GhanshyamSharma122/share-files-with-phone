@@ -656,6 +656,253 @@ body {
     border-radius: 8px;
 }
 
+/* ========== VIDEO STREAMING ========== */
+.stream-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 18px;
+}
+
+.stream-pane {
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid var(--border-color);
+    border-radius: 16px;
+    padding: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.stream-pane h3 {
+    font-size: 1rem;
+    font-weight: 600;
+}
+
+.stream-hint {
+    color: var(--text-secondary);
+    font-size: 0.85rem;
+    line-height: 1.5;
+}
+
+#streamInput { display: none; }
+
+.stream-pane .browse-btn {
+    align-self: flex-start;
+    padding: 10px 18px;
+}
+
+.stream-pick {
+    background: rgba(255, 255, 255, 0.04);
+    border-radius: 10px;
+    padding: 12px;
+    min-height: 52px;
+    display: flex;
+    align-items: center;
+}
+
+.stream-empty {
+    color: var(--text-muted);
+    font-size: 0.85rem;
+}
+
+.stream-picked {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+}
+
+.stream-picked-icon { font-size: 1.5rem; }
+
+.stream-picked-info {
+    flex: 1;
+    min-width: 0;
+}
+
+.stream-picked-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 500;
+}
+
+.stream-picked-meta {
+    font-size: 0.78rem;
+    color: var(--text-muted);
+    margin-top: 2px;
+}
+
+.stream-clear {
+    background: none;
+    border: none;
+    color: var(--error);
+    font-size: 1.3rem;
+    cursor: pointer;
+    padding: 0 4px;
+}
+
+.stream-pane .upload-btn { margin-top: auto; }
+
+.cast-area {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    min-height: 180px;
+}
+
+.cast-empty {
+    text-align: center;
+    color: var(--text-muted);
+    padding: 15px 5px;
+}
+
+.cast-empty-icon {
+    font-size: 2.2rem;
+    display: block;
+    margin-bottom: 8px;
+}
+
+.cast-uploading,
+.cast-ready {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.cast-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    align-self: flex-start;
+    font-size: 0.75rem;
+    color: var(--success);
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+}
+
+.cast-live-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--error);
+    animation: pulse 1.4s infinite;
+}
+
+.cast-file {
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.cast-video {
+    width: 100%;
+    max-height: 420px;
+    background: #000;
+    border-radius: 12px;
+}
+
+.cast-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+}
+
+.action-btn.stream {
+    background: rgba(168, 85, 247, 0.2);
+    color: var(--accent-primary);
+    border: 1px solid rgba(168, 85, 247, 0.35);
+}
+
+.bulk-note {
+    flex-basis: 100%;
+    font-size: 0.75rem;
+    color: var(--text-muted);
+}
+
+/* ========== FULL PLAYER PAGE ========== */
+.player-page {
+    background: #05030a;
+    min-height: 100vh;
+}
+
+.player-shell {
+    max-width: 1200px;
+    margin: 0 auto;
+    padding: 24px;
+}
+
+.player-header {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    margin-bottom: 18px;
+    flex-wrap: wrap;
+}
+
+.player-back {
+    color: var(--accent-primary);
+    text-decoration: none;
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+.player-back:hover { text-decoration: underline; }
+
+.player-meta {
+    flex: 1;
+    min-width: 0;
+}
+
+.player-title {
+    display: block;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.player-size {
+    color: var(--text-muted);
+    font-size: 0.85rem;
+}
+
+.player-stage {
+    background: #000;
+    border-radius: 18px;
+    overflow: hidden;
+    display: flex;
+    justify-content: center;
+    border: 1px solid var(--border-color);
+    box-shadow: var(--shadow-lg);
+}
+
+.player-stage video {
+    width: 100%;
+    max-height: calc(100vh - 200px);
+    background: #000;
+}
+
+.player-help {
+    margin-top: 12px;
+    color: var(--text-muted);
+    font-size: 0.85rem;
+}
+
+.player-unplayable {
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    padding: 60px 24px;
+    gap: 12px;
+}
+
+.player-unplayable-icon { font-size: 3rem; }
+.player-unplayable h2 { font-size: 1.2rem; }
+.player-unplayable p { color: var(--text-secondary); max-width: 520px; }
+
 /* ========== TOAST NOTIFICATIONS ========== */
 .toast-container {
     position: fixed;
@@ -707,6 +954,11 @@ body {
     .qr-code img { width: 130px; height: 130px; }
     .toast-container { left: 12px; right: 12px; bottom: 12px; }
     .toast { min-width: auto; }
+    .stream-grid { grid-template-columns: 1fr; }
+    .cast-video { max-height: 55vh; }
+    .player-shell { padding: 12px; }
+    .player-title { font-size: 0.9rem; }
+    .player-stage video { max-height: calc(100vh - 150px); }
 }
 
 @media (max-width: 480px) {

@@ -95,6 +95,51 @@
             </div>
         </div>
 
+        <!-- VIDEO STREAMING -->
+        <div class="card" id="videoStreamCard">
+            <h2>🎬 Stream Videos</h2>
+            <div class="stream-grid">
+                <div class="stream-pane">
+                    <h3>📱 Stream from this phone</h3>
+                    <p class="stream-hint">
+                        Choose a video on your phone. It starts playing on your PC automatically.
+                        MP4 or WebM works best.
+                    </p>
+                    <input type="file" id="streamInput" accept="video/*">
+                    <label class="browse-btn" for="streamInput">Choose a video</label>
+                    <div class="stream-pick" id="streamPick">
+                        <span class="stream-empty">No video selected yet</span>
+                    </div>
+                    <button class="upload-btn" id="streamSendBtn" onclick="startStreamUpload()" disabled>
+                        <span>📡</span> <span id="streamSendLabel">Stream to PC</span>
+                    </button>
+                    <div class="progress-container" id="streamProgressContainer">
+                        <div class="progress-bar">
+                            <div class="progress-fill" id="streamProgressFill"></div>
+                        </div>
+                        <div class="progress-text">
+                            <span id="streamPercent">0%</span>
+                            <span id="streamSpeed">-</span>
+                            <span id="streamEta">-</span>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="stream-pane">
+                    <h3>📺 Now streaming here</h3>
+                    <div class="cast-area" id="castArea">
+                        <div class="cast-empty">
+                            <span class="cast-empty-icon">📡</span>
+                            <p>Waiting for a video from your phone…</p>
+                            <p class="stream-hint">
+                                Pick a video on your phone and it will appear here automatically.
+                            </p>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
         <!-- FILES SECTION -->
         <div class="card">
             <h2>📁 Files ({{ files|length }})</h2>
@@ -126,6 +171,7 @@
                     <button class="bulk-btn download-all" type="button" onclick="downloadSelected()">
                         ⬇️ Download selected (<span id="selectedCount">0</span>)
                     </button>
+                    <span class="bulk-note">Downloads each file separately</span>
                 </div>
             </div>
 
@@ -146,19 +192,25 @@
                         </div>
                     </div>
                     <div class="file-actions">
-                        {% if f.previewable %}
-                        <button class="action-btn preview" onclick="previewFile('{{ f.name }}', '{{ f.category }}')"
+                        {% if f.category == 'video' %}
+                        <a class="action-btn stream" href="{{ url_for('main.watch', filename=f.name) }}"
+                            target="_blank" rel="noopener" title="Stream this video">
+                            ▶️ <span>Stream</span>
+                        </a>
+                        {% elif f.previewable %}
+                        <button class="action-btn preview" onclick='previewFile({{ f.name|tojson }}, {{ f.category|tojson }})'
                             title="Preview">
                             👁️ <span>Preview</span>
                         </button>
                         {% endif %}
-                        <a class="action-btn download" href="/download/{{ f.name }}" title="Download">
+                        <a class="action-btn download" href="{{ url_for('main.download', filename=f.name) }}"
+                            title="Download">
                             ⬇️ <span>Download</span>
                         </a>
-                        <button class="action-btn copy" onclick="copyLink('{{ f.name }}')" title="Copy Link">
+                        <button class="action-btn copy" onclick='copyLink({{ f.name|tojson }})' title="Copy Link">
                             📋
                         </button>
-                        <button class="action-btn delete" onclick="deleteFile('{{ f.name }}')" title="Delete">
+                        <button class="action-btn delete" onclick='deleteFile({{ f.name|tojson }})' title="Delete">
                             🗑️
                         </button>
                     </div>
